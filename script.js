@@ -29,7 +29,7 @@ function defaultState(){
     onboardingDone:false,
     wizardStep:0,
     settings:{ name:'', weekStart:0, sessionDuration:50, breakDuration:10, longBreakDuration:25,
-      sessionsBeforeLongBreak:3, maxDailyStudyHours:5, darkMode:false },
+      sessionsBeforeLongBreak:3, maxDailyStudyHours:5, darkMode:false, notificationsEnabled:false, notifyMinutesBefore:10 },
     sleep:{ wakeTime:'07:00', bedTime:'23:00', minHours:7, hasNap:false, napTime:'15:30', napDuration:30 },
     school:{ hasSchool:false, days:[], startTime:'08:00', endTime:'14:00', transition:20 },
     prayers:{ fajr:{enabled:false,time:''}, dhuhr:{enabled:false,time:''}, asr:{enabled:false,time:''},
@@ -40,6 +40,7 @@ function defaultState(){
       familyTime:{time:'', duration:0}, personalTime:{time:'', duration:0} },
     phone:{ dailyHours:2, entertainmentTime:'20:30', socialMediaMinutes:30, gamingMinutes:30 },
     schedule:{}, // dateKey -> {items:[...], generatedAt}
+    postponeLog:[], // سجل تأجيلات المستخدم عشان الجدول يتعلّم ويبقى أذكى
     currentDateKey:null,
     rescueApplied:false,
   };
@@ -456,21 +457,38 @@ document.getElementById('btn-next').addEventListener('click', ()=>{
 });
 
 function finishWizardAndGenerate(){
-  const check = validateFeasibility();
-  if(!check.ok){
-    showFeasibilityWarning(check);
-    return;
+  try{
+    const check = validateFeasibility();
+    if(!check.ok){
+      showFeasibilityWarning(check);
+      return;
+    }
+    state.onboardingDone = true;
+    saveState();
+    const startDate = todayObj();
+    generateSchedule(startDate, 14);
+    state.currentDateKey = dateKey(startDate);
+    saveState();
+    showScreen('screen-dashboard');
+    renderDashboard();
+    toast('تم إنشاء جدولك 🎉');
+  }catch(err){
+    console.error('خطأ أثناء إنشاء الجدول:', err);
+    showErrorModal('حصلت مشكلة أثناء إنشاء الجدول', err);
   }
-  state.onboardingDone = true;
-  saveState();
-  const startDate = todayObj();
-  generateSchedule(startDate, 14);
-  state.currentDateKey = dateKey(startDate);
-  saveState();
-  showScreen('screen-dashboard');
-  renderDashboard();
-  toast('تم إنشاء جدولك 🎉');
 }
+function showErrorModal(title, err){
+  openModal(`
+    <div class="modal-title">⚠️ ${title}</div>
+    <div class="warning-box">حصل خطأ تقني ومقدرش أكمل. الرسالة دي ممكن تساعد في تصليحه:</div>
+    <textarea readonly style="width:100%; min-height:110px; font-size:12px; direction:ltr; text-align:left; border:1.5px solid var(--border); border-radius:10px; padding:10px; background:var(--surface-2); color:var(--text);">${escapeHtml((err && (err.stack||err.message)) || String(err))}</textarea>
+    <p class="step-hint">لو ممكن انسخ الرسالة دي وابعتهالي عشان أصلحها بسرعة.</p>
+    <div class="modal-actions"><button class="btn btn-primary btn-block" id="err-ok">تمام</button></div>`);
+  document.getElementById('err-ok').addEventListener('click', closeModal);
+}
+window.addEventListener('error', (e)=>{
+  console.error('خطأ عام غير متوقع:', e.error||e.message);
+});
 
 /* ===================================================================
    3) إدارة الكيانات (مودالات الإضافة/التعديل)
@@ -672,31 +690,60 @@ function showFeasibilityWarning(check){
 /* ===================================================================
    5) محرّك إنشاء الجدول
    =================================================================== */
+/* ---------------------------- سجل التأجيل (لتعلّم سلوك المستخدم) ---------------------------- */
+function logPostpone(subject){
+  if(!subject) return;
+  if(!Array.isArray(state.postponeLog)) state.postponeLog = [];
+  state.postponeLog.push({subject, at: Date.now()});
+  if(state.postponeLog.length > 300) state.postponeLog = state.postponeLog.slice(-300);
+  saveState();
+}
+function recentPostponeCount(subject){
+  if(!subject || !Array.isArray(state.postponeLog)) return 0;
+  const cutoff = Date.now() - 21*24*60*60*1000; // آخر 21 يوم
+  return state.postponeLog.filter(p=> p.subject===subject && p.at>=cutoff).length;
+}
+
 function buildWorkQueue(){
   const q = [];
-  // المحاضرات (مشاهدة)
+  const baseSession = state.settings.sessionDuration || 50;
+  // المحاضرات (مشاهدة) — حمل معرفي عالي، محتاجة تركيز في وقت النشاط
   state.lectures.forEach(lec=>{
     const remaining = Math.max(0,(lec.totalDuration||0)-(lec.watchedDuration||0));
     if(remaining>0){
       q.push({type:'lecture', ref:lec.id, subject:lec.subject, title:`${lec.subject} — ${lec.name}`,
-        remaining, priority:(lec.prerequisite?95:65)});
+        remaining, priority:(lec.prerequisite?95:65), load:'heavy', preferredChunk:baseSession});
     }
     if(lec.hasHomework && lec.expectedSolveTime>0){
       q.push({type:'lecture-homework', ref:lec.id, subject:lec.subject, title:`حل واجب — ${lec.name}`,
-        remaining:lec.expectedSolveTime, priority:55, dependsOn:lec.id, dependsRemainingAtStart:remaining});
+        remaining:lec.expectedSolveTime, priority:55, dependsOn:lec.id, dependsRemainingAtStart:remaining,
+        load:'heavy', preferredChunk:baseSession});
     }
   });
-  // المهام
+  // المهام — الأولوية العالية بتحتاج تركيز، الباقي أخف
   state.tasks.filter(t=>!t.completed).forEach(t=>{
     q.push({type:'task', ref:t.id, subject:t.subject, title:t.name, remaining:Math.max(0,t.expectedTime||0),
-      priority: PRIORITY_SCORE[t.priority]||50, deadline:t.deadline||null});
+      priority: PRIORITY_SCORE[t.priority]||50, deadline:t.deadline||null,
+      load: t.priority==='high' ? 'heavy' : 'light', preferredChunk:baseSession});
   });
-  // مذاكرة عامة للمواد (بحسب الساعات الأسبوعية المطلوبة)
+  // مذاكرة عامة للمواد — مادة ضعيفة/مهمة = تأسيس (حمل عالي)، مادة كويسة = مراجعة خفيفة
   state.subjects.forEach(sub=>{
     const minutes = (sub.weeklyHours||0)*60;
     if(minutes>0){
+      const heavy = sub.level==='weak' || sub.importance==='high';
       q.push({type:'subject-study', ref:sub.id, subject:sub.name, title:`مذاكرة ${sub.name}`, remaining:minutes,
-        priority:(IMPORTANCE_SCORE[sub.importance]||40) + (sub.level==='weak'?25:sub.level==='medium'?10:0)});
+        priority:(IMPORTANCE_SCORE[sub.importance]||40) + (sub.level==='weak'?25:sub.level==='medium'?10:0),
+        load: heavy?'heavy':'light', preferredChunk:baseSession});
+    }
+  });
+  // تعديل حسب سلوكك: أي مادة بتتأجل كتير، بنحاول نبكّرها في وقت نشاطك ونقلل حجم الجرعة بتاعتها
+  q.forEach(item=>{
+    const postponed = recentPostponeCount(item.subject);
+    if(postponed>=2){
+      item.priority += 18;
+      item.load = 'heavy'; // نحاول نحطها في وقت النشاط بدل ما تتهمل في آخر اليوم
+      item.preferredChunk = Math.max(15, Math.round((item.preferredChunk||baseSession)*0.65));
+      item.wasBoosted = true;
     }
   });
   q.sort((a,b)=>{
@@ -706,6 +753,26 @@ function buildWorkQueue(){
     return 0;
   });
   return q;
+}
+/* يختار أفضل عنصر مناسب للحظة دي: يوازن بين الأولوية، تنويع المواد، مناسبة وقت النشاط،
+   وعدم سيطرة مادة واحدة على اليوم كله حتى لو أولويتها عالية */
+function pickBestQueueItem(candidates, lastSubject, isFreshSlot, subjectMinutesToday, dailyMax){
+  if(!candidates.length) return null;
+  // استبعاد المواد اللي خدت نصيبها الأكبر من وقت النهاردة (لو فيه بدائل)، عشان مادة واحدة متستحوذش على اليوم كله
+  const notOverused = candidates.filter(it=>{
+    const usedShare = dailyMax>0 ? (subjectMinutesToday[it.subject]||0) / dailyMax : 0;
+    return usedShare <= 0.45;
+  });
+  const pool = notOverused.length ? notOverused : candidates;
+  let best = null, bestScore = -Infinity;
+  pool.forEach(it=>{
+    let score = it.priority;
+    const matchesEnergy = isFreshSlot ? it.load==='heavy' : it.load==='light';
+    if(matchesEnergy) score += 12;
+    if(it.subject === lastSubject) score -= 25; // نوّع المواد، متكررش نفس المادة على طول
+    if(score > bestScore){ bestScore = score; best = it; }
+  });
+  return best;
 }
 
 function buildFixedBlocks(date){
@@ -804,6 +871,7 @@ function generateSchedule(startDate, numDays){
   const wake = timeToMin(state.sleep.wakeTime);
   let bed = timeToMin(state.sleep.bedTime); if(bed<=wake) bed += 1440;
   const bufferBeforeBed = 20;
+  const freshCutoff = wake + (bed - wake) * 0.55; // أول شوية من اليوم = وقت نشاط، والباقي أقرب للتعب
 
   for(let d=0; d<numDays; d++){
     const date = addDays(startDate, d);
@@ -825,21 +893,28 @@ function generateSchedule(startDate, numDays){
     let dailyUsed = 0;
     const dailyMax = s.maxDailyStudyHours*60;
     let sessionsCount = 0;
+    let lastSubject = null;
+    const subjectMinutesToday = {};
 
     slots.forEach(slot=>{
       let c = slot.start;
       while(c < slot.end && dailyUsed < dailyMax){
-        const item = queue.find(it=>{
+        const candidates = queue.filter(it=>{
           if(it.remaining<=0) return false;
           if(it.dependsOn){ const dep = queue.find(x=>x.ref===it.dependsOn && x.type==='lecture'); if(dep && dep.remaining>0) return false; }
           return true;
         });
+        const isFreshSlot = c < freshCutoff;
+        const item = pickBestQueueItem(candidates, lastSubject, isFreshSlot, subjectMinutesToday, dailyMax);
         if(!item) break;
-        const chunk = Math.min(s.sessionDuration, item.remaining, slot.end-c, dailyMax-dailyUsed);
+        const chunkSize = item.preferredChunk || s.sessionDuration;
+        const chunk = Math.min(chunkSize, item.remaining, slot.end-c, dailyMax-dailyUsed);
         if(chunk < 15) break;
         events.push({id:uid(), start:c, end:c+chunk, type:item.type, title:item.title,
           meta: subtitleFor(item), icon:ICONS[item.type]||'📚', completed:false, fixed:false, ref:item.ref, subject:item.subject});
         item.remaining -= chunk; c += chunk; dailyUsed += chunk; sessionsCount++;
+        subjectMinutesToday[item.subject] = (subjectMinutesToday[item.subject]||0) + chunk;
+        lastSubject = item.subject;
         const brk = (sessionsCount % s.sessionsBeforeLongBreak===0) ? s.longBreakDuration : s.breakDuration;
         if(c+brk <= slot.end){
           events.push({id:uid(), start:c, end:c+brk, type:'break', title:(brk>=s.longBreakDuration?'راحة طويلة ☕':'راحة قصيرة ☕'), icon:ICONS.break, completed:false, fixed:false});
@@ -926,18 +1001,75 @@ function renderRescueScreen(){
    7) لوحة التحكم (Dashboard)
    =================================================================== */
 function renderDashboard(){
-  document.getElementById('dash-username').textContent = state.settings.name ? `يا ${state.settings.name} 🌟` : '';
-  if(!state.currentDateKey) state.currentDateKey = dateKey(todayObj());
-  const date = new Date(state.currentDateKey);
-  ensureScheduleFor(date);
-  renderRescueBanner();
-  document.getElementById('day-switcher-label').textContent = formatDateLabel(date);
-  renderSummaryCards(date);
-  renderTimeline(date);
+  try{
+    document.getElementById('dash-username').textContent = state.settings.name ? `يا ${state.settings.name} 🌟` : '';
+    if(!state.currentDateKey) state.currentDateKey = dateKey(todayObj());
+    const date = new Date(state.currentDateKey);
+    ensureScheduleFor(date);
+    renderRescueBanner();
+    document.getElementById('day-switcher-label').textContent = formatDateLabel(date);
+    renderSummaryCards(date);
+    renderTimeline(date);
+    scheduleTodayNotifications(date);
+  }catch(err){
+    console.error('خطأ أثناء عرض الصفحة الرئيسية:', err);
+    showErrorModal('حصلت مشكلة في عرض جدولك', err);
+  }
 }
 function currentDayData(date){
   const dk = dateKey(date);
   return state.schedule[dk] || {items:[]};
+}
+
+/* ---------------------------- تنبيهات المتصفح (اختيارية) ---------------------------- */
+let scheduledNotificationTimers = [];
+function clearScheduledNotifications(){
+  scheduledNotificationTimers.forEach(id=>clearTimeout(id));
+  scheduledNotificationTimers = [];
+}
+const NO_NOTIFY_TYPES = ['break','buffer','wake','sleep'];
+function scheduleTodayNotifications(date){
+  clearScheduledNotifications();
+  if(!state.settings.notificationsEnabled) return;
+  if(!('Notification' in window)) return;
+  if(Notification.permission !== 'granted') return;
+  if(dateKey(date) !== dateKey(todayObj())) return; // بس لو الشاشة المعروضة هي اليوم الحقيقي
+  const now = new Date();
+  const nowMin = now.getHours()*60 + now.getMinutes();
+  const secsIntoMinute = now.getSeconds();
+  const before = state.settings.notifyMinutesBefore || 10;
+  const items = currentDayData(date).items;
+  items.forEach(it=>{
+    if(NO_NOTIFY_TYPES.includes(it.type) || it.point) return;
+    if(it.completed) return;
+    const notifyAt = it.start - before;
+    if(notifyAt <= nowMin) return; // فات وقت التنبيه بالفعل
+    const delayMs = (notifyAt - nowMin) * 60000 - secsIntoMinute*1000;
+    if(delayMs <= 0) return;
+    const timerId = setTimeout(()=>{
+      try{
+        const n = new Notification('نظّم يومك 📚', {
+          body: `بعد ${before} دقايق: ${it.icon||''} ${it.title}`,
+          tag: it.id,
+        });
+        n.onclick = ()=>{ window.focus(); n.close(); };
+      }catch(e){ console.error('تعذر إظهار التنبيه', e); }
+    }, delayMs);
+    scheduledNotificationTimers.push(timerId);
+  });
+}
+async function enableNotifications(){
+  if(!('Notification' in window)){
+    toast('متصفحك مش بيدعم التنبيهات للأسف');
+    return false;
+  }
+  if(Notification.permission === 'granted') return true;
+  if(Notification.permission === 'denied'){
+    toast('لازم تسمح بالتنبيهات من إعدادات المتصفح نفسه الأول');
+    return false;
+  }
+  const perm = await Notification.requestPermission();
+  return perm === 'granted';
 }
 function renderSummaryCards(date){
   const items = currentDayData(date).items;
@@ -1036,14 +1168,17 @@ function openNotDoneModal(date, id){
       <button class="btn btn-danger-outline btn-block" id="nd-cancel">إلغاء المهمة</button>
     </div>`);
   document.getElementById('nd-tomorrow').addEventListener('click', ()=>{
+    logPostpone(it.subject);
     moveItemToDay(date, id, addDays(date,1));
     closeModal(); toast('اتنقلت لبكرة');
   });
   document.getElementById('nd-nearest').addEventListener('click', ()=>{
+    logPostpone(it.subject);
     moveItemToNearestSlot(date, id);
     closeModal();
   });
   document.getElementById('nd-cancel').addEventListener('click', ()=>{
+    logPostpone(it.subject);
     day.items = day.items.filter(x=>x.id!==id);
     saveState(); closeModal(); renderTimeline(date); renderSummaryCards(date);
     toast('اتلغت المهمة');
@@ -1252,6 +1387,8 @@ function renderStats(){
   const topSubject = Object.entries(bySubject).sort((a,b)=>b[1]-a[1])[0];
   const rescue = computeRescueStats();
   const streak = computeStreak();
+  const boostedSubjects = [...new Set(state.subjects.map(s=>s.name).concat(state.lectures.map(l=>l.subject)).concat(state.tasks.map(t=>t.subject)))]
+    .filter(name => name && recentPostponeCount(name) >= 2);
 
   document.getElementById('stats-body').innerHTML = `
     <div class="stat-grid">
@@ -1265,7 +1402,8 @@ function renderStats(){
     <div class="progress-bar-row">
       <div class="lbl-row"><span>نسبة إنجاز الأسبوع</span><span>${completionRate}%</span></div>
       <div class="bar-track"><div class="bar-fill" style="width:${completionRate}%"></div></div>
-    </div>`;
+    </div>
+    ${boostedSubjects.length ? `<div class="info-box">🧠 لاحظنا إنك بتأجل <b>${boostedSubjects.map(escapeHtml).join('، ')}</b> كتير، فبقينا نحطهالك بدري في يومك وبأجزاء أصغر عشان تسهل عليك.</div>` : ''}`;
 }
 function computeStreak(){
   let streak=0;
@@ -1295,6 +1433,14 @@ function renderSettings(){
     </div>
     <div class="field"><label>أقصى ساعات مذاكرة يوميًا</label><input type="number" step="0.5" id="st-maxhours" value="${s.maxDailyStudyHours}"></div>
     <div class="switch-row"><span>الوضع الليلي 🌙</span><div class="switch ${s.darkMode?'on':''}" id="st-dark"></div></div>
+    <div class="switch-row">
+      <span>تنبيهات المتصفح 🔔<br><span class="sub-label">تفكّرك بكل حاجة في جدولك قبل معادها بـ${s.notifyMinutesBefore||10} دقايق (لازم الموقع يكون مفتوح عندك)</span></span>
+      <div class="switch ${s.notificationsEnabled?'on':''}" id="st-notif"></div>
+    </div>
+    <div class="field" id="notif-minutes-wrap" ${s.notificationsEnabled?'':'hidden'}>
+      <label>قبل المعاد بكام دقيقة؟</label>
+      <input type="number" id="st-notif-minutes" min="1" max="60" value="${s.notifyMinutesBefore||10}">
+    </div>
     <div class="divider"></div>
     <button class="btn btn-outline btn-block" id="st-edit-answers" style="margin-bottom:10px;">✏️ تعديل بيانات الخطة (النوم، المدرسة، الصلاة، الرياضة، الأكل...)</button>
     <div class="small-note" style="margin-bottom:14px;">هيوديك لنفس أسئلة البداية معبّاة بإجاباتك الحالية، عدّل اللي عايزه وهنعيد بناء جدولك تلقائيًا في الآخر.</div>
@@ -1316,6 +1462,30 @@ function renderSettings(){
     e.currentTarget.classList.toggle('on');
     s.darkMode = e.currentTarget.classList.contains('on');
     applyDarkMode(); saveState();
+  });
+  document.getElementById('st-notif').addEventListener('click', async (e)=>{
+    const sw = e.currentTarget;
+    const turningOn = !sw.classList.contains('on');
+    if(turningOn){
+      const granted = await enableNotifications();
+      if(!granted){ return; } // السويتش هيفضل زي ما هو من غير ما يتفعّل
+      sw.classList.add('on');
+      s.notificationsEnabled = true;
+      document.getElementById('notif-minutes-wrap').hidden = false;
+      toast('تمام، هتوصلك تنبيهات وانت فاتح الموقع 🔔');
+    } else {
+      sw.classList.remove('on');
+      s.notificationsEnabled = false;
+      document.getElementById('notif-minutes-wrap').hidden = true;
+      clearScheduledNotifications();
+    }
+    saveState();
+    if(document.getElementById('screen-dashboard').classList.contains('active')) renderDashboard();
+  });
+  const notifMinutesInput = document.getElementById('st-notif-minutes');
+  if(notifMinutesInput) notifMinutesInput.addEventListener('change', e=>{
+    s.notifyMinutesBefore = Number(e.target.value)||10; saveState();
+    if(document.getElementById('screen-dashboard').classList.contains('active')) renderDashboard();
   });
   document.getElementById('st-export').addEventListener('click', exportDataJSON);
   document.getElementById('st-import').addEventListener('change', importDataJSON);
